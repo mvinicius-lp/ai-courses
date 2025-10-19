@@ -1,12 +1,15 @@
 import requests
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from app.db.mongo import insert_embedding
+import numpy as np
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from app.db.mongo import insert_embedding, collection
 
 OLLAMA_API_URL = "http://localhost:11434/api/embeddings"
+LLM_API_URL = "http://localhost:11434/api/generate"
 EMBED_MODEL = "nomic-embed-text"
+LLM_MODEL = "llama3.1"  
 
 
-def generate_embedding(text: str) -> list:
+def generate_embedding(text: str):
     """Gera embeddings usando o Ollama."""
     response = requests.post(
         OLLAMA_API_URL,
@@ -17,43 +20,82 @@ def generate_embedding(text: str) -> list:
 
 
 def chunk_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 100):
-    """Divide o texto em chunks menores usando LangChain."""
+    """Divide o texto em chunks menores."""
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap
     )
-    docs = splitter.create_documents([text])
-    return docs
+    return splitter.create_documents([text])
 
 
-def save_text_embeddings(text: str, metadata: dict = None) -> dict:
-    """
-    Divide o texto em chunks, gera embeddings para cada chunk
-    e salva no MongoDB com os metadados fornecidos.
-    """
+def save_text_embeddings(text: str, metadata: dict = None):
+    """Divide o texto em chunks, gera embeddings e salva cada chunk no MongoDB."""
     chunks = chunk_text(text)
-
-    if not chunks:
-        raise ValueError("O texto não gerou chunks válidos.")
-
     total_chunks = 0
+
     for i, chunk in enumerate(chunks, start=1):
-        chunk_content = chunk.page_content.strip()
-        if not chunk_content:
+        chunk_text = chunk.page_content.strip()
+        if not chunk_text:
             continue
 
-        # Gera embedding do chunk
-        embedding = generate_embedding(chunk_content)
+        embedding = generate_embedding(chunk_text)
 
-        # Metadados do chunk
         chunk_metadata = {
             **(metadata or {}),
             "chunk_index": i,
-            "chunk_length": len(chunk_content),
+            "chunk_length": len(chunk_text),
         }
 
-        # Salva no MongoDB
-        insert_embedding(chunk_content, embedding, chunk_metadata)
+        insert_embedding(chunk_text, embedding, chunk_metadata)
         total_chunks += 1
 
     return {"status": "ok", "chunks_processed": total_chunks}
+
+
+def cosine_similarity(vec1, vec2):
+    """Calcula similaridade entre dois vetores."""
+    v1, v2 = np.array(vec1), np.array(vec2)
+    return np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+
+
+def query_course_embeddings(course_id: str, question: str, k: int = 3):
+    """Busca os k chunks mais relevantes para uma pergunta e gera resposta com LLM."""
+    query_embedding = generate_embedding(question)
+
+    docs = list(collection.find({"metadata.course_id": course_id}))
+    if not docs:
+        return {"error": f"Nenhum conteúdo encontrado para o course_id {course_id}"}
+
+    for doc in docs:
+        doc["similarity"] = cosine_similarity(query_embedding, doc["embedding"])
+
+    top_docs = sorted(docs, key=lambda x: x["similarity"], reverse=True)[:k]
+
+    context = "\n\n".join([d["text"] for d in top_docs])
+
+    prompt = f"""
+    Você é um assistente educacional.
+    Com base no conteúdo abaixo, responda de forma clara e didática à pergunta.
+
+    ### Contexto:
+    {context}
+
+    ### Pergunta:
+    {question}
+
+    ### Resposta:
+    """
+    response = requests.post(
+        LLM_API_URL,
+        json={"model": LLM_MODEL, "prompt": prompt, "stream": False}
+    )
+    response.raise_for_status()
+
+    answer = response.json().get("response", "").strip()
+
+    return {
+        "course_id": course_id,
+        "question": question,
+        "answer": answer,
+        "chunks_used": len(top_docs)
+    }
